@@ -375,27 +375,43 @@ def validate_stream_audio(request: dict, provider: Any, base_url: Any) -> None:
             raise ValueError("Codex Responses input_audio unsupported in the final request.")
 
 
+def _is_pcm16_wav(raw: bytes) -> bool:
+    """Check fmt directly: wave rounds sample widths up and ignores byte rate and block alignment."""
+    import struct
+
+    if raw[:4] != b"RIFF" or raw[8:12] != b"WAVE" or int.from_bytes(raw[4:8], "little") != len(raw) - 8:
+        return False
+    offset, seen_fmt = 12, False
+    while offset + 8 <= len(raw):
+        chunk, size = struct.unpack_from("<4sI", raw, offset)
+        offset += 8
+        if offset + size > len(raw):
+            return False
+        if chunk == b"fmt ":
+            if seen_fmt or size not in (16, 18) or (size == 18 and raw[offset + 16:offset + 18] != b"\0\0"):
+                return False
+            if struct.unpack_from("<HHIIHH", raw, offset) != (1, 1, 24000, 48000, 2, 16):
+                return False
+            seen_fmt = True
+        elif chunk == b"data":
+            return seen_fmt and size > 0 and size % 2 == 0 and offset + size == len(raw)
+        offset += size + size % 2  # RIFF chunks are word-aligned.
+    return False
+
+
 def _input_audio_part(part: dict, allowed: bool) -> dict:
     if not allowed:
         raise ValueError("Codex Responses input_audio unsupported for this route, model or role.")
     import base64
-    import io
-    import struct
-    import wave
 
     url = part.get("audio_url")
     # Bounded inline audio only. Never fetch a URL or open a path supplied in history.
     if isinstance(url, str) and url.startswith(_WAV_PREFIX) and len(url) <= len(_WAV_PREFIX) + _MAX_AUDIO_BASE64:
         try:
             raw = base64.b64decode(url[len(_WAV_PREFIX):], validate=True)
-            source = io.BytesIO(raw)
-            with wave.open(source) as wav:
-                frames = wav.getnframes()
-                if (frames and (wav.getnchannels(), wav.getsampwidth(), wav.getframerate()) == (1, 2, 24000)
-                        and int.from_bytes(raw[4:8], "little") == len(raw) - 8
-                        and len(wav.readframes(frames)) == frames * 2 and source.tell() == len(raw)):
-                    return {"type": "input_audio", "audio_url": url}
-        except (ValueError, EOFError, wave.Error, OSError, struct.error):
+            if _is_pcm16_wav(raw):
+                return {"type": "input_audio", "audio_url": url}
+        except ValueError:
             pass
     raise ValueError("Expected an inline base64 WAV (24 kHz mono PCM16, at most 15 MiB).")
 

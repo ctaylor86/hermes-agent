@@ -1,6 +1,7 @@
 """Synthetic WAV through both Responses preflights, stopping before network dispatch."""
 
 import base64
+import json
 import wave
 from types import SimpleNamespace
 
@@ -100,6 +101,9 @@ def test_audio_budget_and_trailing_bytes(monkeypatch, tmp_path):
         url = "data:audio/wav;base64," + base64.b64encode(blob).decode()
         return {"role": "user", "content": [{"type": "input_audio", "audio_url": url}]}
 
+    junk = b"JUNK\x01\x00\x00\x00x\x00"
+    shifted = raw[:4] + (len(raw) + len(junk) - 8).to_bytes(4, "little") + raw[8:12] + junk + raw[12:]
+    assert adapter._is_pcm16_wav(shifted)
     padded = raw + b"unrelated"
     for blob in (padded, padded[:4] + (len(padded) - 8).to_bytes(4, "little") + padded[8:]):
         with pytest.raises(ValueError, match="WAV"):
@@ -110,6 +114,38 @@ def test_audio_budget_and_trailing_bytes(monkeypatch, tmp_path):
         adapter._chat_messages_to_responses_input([message(raw), message(raw)], allow_audio=True)
     with pytest.raises(ValueError, match="limit"):
         adapter._preflight_codex_input_items(items * 2, allow_audio=True)
+
+
+def test_error_dump_omits_echoed_audio(monkeypatch, tmp_path):
+    import httpx
+
+    agent = _build_agent(monkeypatch)
+    agent.logs_dir = tmp_path
+    data = base64.b64encode(_wav(tmp_path)).decode()
+    url = "data:audio/wav;base64," + data
+    request = {"input": [{"role": "user", "content": [{"type": "input_audio", "audio_url": url}]}]}
+    error = httpx.HTTPStatusError("Rejected recording: " + url, request=httpx.Request("POST", agent.base_url),
+                                  response=httpx.Response(400, json={"echo": url}))
+    path = agent._dump_api_request_debug(request, reason="test", error=error)
+    assert path is not None
+    dumped = path.read_text(encoding="utf-8")
+    info = json.loads(dumped)["error"]
+    assert info["response_status"] == 400
+    assert "[audio omitted]" in info["message"] and "[audio omitted]" in info["response_text"]
+    assert data[:32] not in dumped and data[-32:] not in dumped
+    assert request["input"][0]["content"][0]["audio_url"] == url
+
+
+@pytest.mark.parametrize("offset, replacement", [(34, b"\x0c\x00"), (32, b"\x04\x00"), (28, bytes(4))],
+                         ids=["12-bit", "block-alignment", "byte-rate"])
+def test_reject_inconsistent_pcm_header(tmp_path, offset, replacement):
+    from agent.codex_responses_adapter import _input_audio_part
+
+    raw = bytearray(_wav(tmp_path))
+    raw[offset:offset + len(replacement)] = replacement
+    url = "data:audio/wav;base64," + base64.b64encode(raw).decode()
+    with pytest.raises(ValueError, match="WAV"):
+        _input_audio_part({"type": "input_audio", "audio_url": url}, allowed=True)
 
 
 def test_codex_audio_fails_closed(monkeypatch):

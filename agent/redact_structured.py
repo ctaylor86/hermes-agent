@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 from agent.redact_secret_sources import redact_secret_source_values
@@ -100,6 +101,9 @@ def _redact_number(value: float, key: Any) -> Any:
 
 
 def _redact_leaf(value: str, key: Any) -> str:
+    # Provider exceptions and serialized response bodies can echo an entire recording.
+    if re.search(r"data:audio\\?/", value, re.IGNORECASE):
+        return "[audio omitted]"
     # Keyless leaves (list/tuple items, a bare top-level string) are still
     # redacted as quoted JSON, the shape _settled sees: an unquoted
     # "DB_PASSWORD=..." leaf redacts to "DB_PASSWORD=***", whose closing

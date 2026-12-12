@@ -148,11 +148,12 @@ def build_request_payload(
     # extra_body, kwargs strings) — see sanitize_outbound_kwargs for the #50959 rationale.
     sanitize_outbound_kwargs(agent, api_kwargs)
     if agent.api_mode == "codex_responses":
-        from agent.codex_responses_adapter import drops_replay_item_ids
+        from agent.codex_responses_adapter import drops_replay_item_ids, supports_codex_audio
 
         api_kwargs = agent._get_transport().preflight_kwargs(
             api_kwargs, allow_stream=False, drop_replay_item_ids=drops_replay_item_ids(agent.base_url),
             sanitize_harmony_tokens=agent._is_codex_backend(),
+            allow_audio=supports_codex_audio(agent.provider, agent.base_url, api_kwargs.get("model")),
         )
     # OpenRouter caching replays identical responses, even empty ones; an empty-response
     # retry must bypass the cache.

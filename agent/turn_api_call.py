@@ -92,11 +92,12 @@ def perform_api_call(
 
     def _perform_api_call(next_api_kwargs):
         if agent.api_mode == "codex_responses":
-            from agent.codex_responses_adapter import drops_replay_item_ids
+            from agent.codex_responses_adapter import drops_replay_item_ids, supports_codex_audio
 
             next_api_kwargs = agent._get_transport().preflight_kwargs(
                 next_api_kwargs, allow_stream=False, drop_replay_item_ids=drops_replay_item_ids(agent.base_url),
                 sanitize_harmony_tokens=agent._is_codex_backend(),
+                allow_audio=supports_codex_audio(agent.provider, agent.base_url, next_api_kwargs.get("model")),
             )
         if _use_streaming:
             return agent._interruptible_streaming_api_call(

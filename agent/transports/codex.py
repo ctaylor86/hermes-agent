@@ -719,7 +719,7 @@ class ResponsesApiTransport(ProviderTransport):
     def convert_messages(self, messages: list[dict[str, Any]], **kwargs) -> Any:
         """Convert OpenAI chat messages to Responses API input items."""
         from agent.codex_responses_adapter import (
-            _chat_messages_to_responses_input, _wire_model_identity, responses_endpoint_quirks,
+            _chat_messages_to_responses_input, _wire_model_identity, responses_endpoint_quirks, supports_codex_audio,
         )
 
         self._last_issuer_model = _wire_model_identity(kwargs.get("model"))
@@ -730,6 +730,7 @@ class ResponsesApiTransport(ProviderTransport):
             replay_encrypted_reasoning=bool(kwargs.get("replay_encrypted_reasoning", True)),
             current_issuer_kind=self._resolve_issuer_kind(kwargs, endpoint),
             current_issuer_model=self._last_issuer_model,
+            allow_audio=supports_codex_audio(kwargs.get("provider"), kwargs.get("base_url"), self._last_issuer_model),
             native_compaction_eligible=_native_compaction_active(kwargs.get("context_management")),
         )
 
@@ -807,7 +808,7 @@ class ResponsesApiTransport(ProviderTransport):
             "model": wire_model,
             "instructions": instructions,
             "input": self.convert_messages(
-                payload_messages, is_xai_responses=is_xai_responses, endpoint=endpoint,
+                payload_messages, is_xai_responses=is_xai_responses, endpoint=endpoint, provider=params.get("provider"),
                 replay_encrypted_reasoning=replay_encrypted_reasoning, base_url=params.get("base_url"),
                 is_codex_backend=is_codex_backend, context_management=context_management, model=wire_model,
             ),
@@ -996,7 +997,7 @@ class ResponsesApiTransport(ProviderTransport):
 
     def preflight_kwargs(
         self, api_kwargs: Any, *, allow_stream: bool = False, drop_replay_item_ids: bool = False,
-        sanitize_harmony_tokens: bool = False,
+        sanitize_harmony_tokens: bool = False, allow_audio: bool = False,
     ) -> dict:
         """Validate and sanitize Codex API kwargs before the call.
 
@@ -1007,7 +1008,7 @@ class ResponsesApiTransport(ProviderTransport):
 
         normalized = _preflight_codex_api_kwargs(
             api_kwargs, allow_stream=allow_stream, drop_replay_item_ids=drop_replay_item_ids,
-            sanitize_harmony_tokens=sanitize_harmony_tokens,
+            sanitize_harmony_tokens=sanitize_harmony_tokens, allow_audio=allow_audio,
         )
         _bound_prompt_cache_key_field(normalized)
         _bound_prompt_cache_key_field(normalized.get("extra_body"))

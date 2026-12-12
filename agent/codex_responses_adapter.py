@@ -300,7 +300,7 @@ def _neutralize_harmony_structure(value: Any) -> Any:
 # --- Multimodal content helpers ---------------------------------------------
 
 def _iter_content_parts(content: list) -> Iterator[tuple[str, Any]]:
-    """Yield ``("text", str)`` / ``("image", part)`` for recognized chat parts."""
+    """Yield text or typed media for recognized chat parts."""
     for part in content:
         if isinstance(part, str) and part:
             yield "text", part
@@ -310,6 +310,48 @@ def _iter_content_parts(content: list) -> Iterator[tuple[str, Any]]:
                 yield "text", part["text"]
             elif ptype in _IMAGE_PART_TYPES:
                 yield "image", part
+            elif ptype == "input_audio":
+                yield "audio", part
+
+
+def guard_codex_audio_fallback(api_mode: str, api_messages: list) -> None:
+    # A Codex audio turn may be retried on another provider. Never forward its
+    # inline recording via a generic chat-completions passthrough.
+    if api_mode != "codex_responses" and any(
+        isinstance(part, dict) and "audio_url" in part and _part_type(part) == "input_audio"
+        for msg in api_messages if isinstance(msg, dict) and isinstance(msg.get("content"), list)
+        for part in msg["content"]
+    ):
+        raise ValueError("Codex Responses input_audio unsupported on this route.")
+
+
+def supports_codex_audio(provider: Any, base_url: Any, model: Any) -> bool:
+    """Only the verified subscription route, never a compatible proxy."""
+    from agent.codex_headers import is_official_codex_base_url
+    return provider == "openai-codex" and model == "gpt-6.3-astra" and is_official_codex_base_url(str(base_url))
+
+
+def _input_audio_part(part: dict, allowed: bool) -> dict:
+    if not allowed:
+        raise ValueError("Codex Responses input_audio unsupported for this route, model or role.")
+    import base64
+    import io
+    import struct
+    import wave
+
+    url = part.get("audio_url")
+    prefix = "data:audio/wav;base64,"
+    # Bounded inline audio only. Never fetch a URL or open a path supplied in history.
+    if isinstance(url, str) and url.startswith(prefix) and len(url) <= len(prefix) + 20 * 1024 * 1024:
+        try:
+            with wave.open(io.BytesIO(base64.b64decode(url[len(prefix):], validate=True))) as wav:
+                frames = wav.getnframes()
+                if (wav.getnchannels(), wav.getsampwidth(), wav.getframerate()) == (1, 2, 24000) and frames:
+                    if len(wav.readframes(frames)) == frames * 2:
+                        return {"type": "input_audio", "audio_url": url}
+        except (ValueError, EOFError, wave.Error, OSError, struct.error):
+            pass
+    raise ValueError("Expected an inline base64 WAV (24 kHz mono PCM16, at most 15 MiB).")
 
 
 def _input_image_part(part: dict[str, Any], role: str = "user", *, keep_empty_url: bool) -> Optional[dict[str, Any]]:
@@ -343,11 +385,13 @@ def _input_image_part(part: dict[str, Any], role: str = "user", *, keep_empty_ur
     return image_part
 
 
-def _chat_content_to_responses_parts(content: Any, *, role: str = "user") -> list[dict[str, Any]]:
+def _chat_content_to_responses_parts(
+    content: Any, *, role: str = "user", allow_audio: bool = False,
+) -> list[dict[str, Any]]:
     """Chat-style multimodal content → Responses API input parts ([] if not a list). Text is
     ``input_text`` (user) / ``output_text`` (assistant) — the API rejects the wrong type per role;
     ``input_image`` is only legal on user messages (see :func:`_input_image_part`). Unsupported
-    video parts fail closed instead of silently turning a video request into a text-only request."""
+    audio and video fail closed instead of silently turning a media request into a text-only request."""
     for part in _as_list(content):
         if isinstance(part, dict) and (ptype := _part_type(part)) in _VIDEO_PART_TYPES:
             raise ValueError(
@@ -358,6 +402,8 @@ def _chat_content_to_responses_parts(content: Any, *, role: str = "user") -> lis
     for kind, payload in _iter_content_parts(_as_list(content)):
         if kind == "text":
             converted.append({"type": text_type, "text": payload})
+        elif kind == "audio":
+            converted.append(_input_audio_part(payload, allow_audio and role == "user"))
         elif (part := _input_image_part(payload, role, keep_empty_url=False)) is not None:
             converted.append(part)
     return converted
@@ -373,9 +419,11 @@ def _summarize_user_message_for_log(content: Any, *, sep: str = " ") -> str:
             return ""
     parts = list(_iter_content_parts(content))
     text_bits = [payload for kind, payload in parts if kind == "text"]
-    image_count = len(parts) - len(text_bits)
+    image_count = sum(kind == "image" for kind, _ in parts)
+    audio_count = sum(kind == "audio" for kind, _ in parts)
     note = f"[{image_count} image{'s' if image_count != 1 else ''}]" if image_count else ""
-    return " ".join(bit for bit in (note, sep.join(text_bits).strip()) if bit)
+    audio = f"[{audio_count} audio]" if audio_count else ""
+    return " ".join(bit for bit in (note, audio, sep.join(text_bits).strip()) if bit)
 
 
 # --- ID helpers ---------------------------------------------------------------
@@ -671,7 +719,7 @@ def _tool_output_items(msg: dict[str, Any], *, wire_ids: Optional[_WireCallIds] 
 def _chat_messages_to_responses_input(
     messages: list[dict[str, Any]], *, is_xai_responses: bool = False, drop_replay_item_ids: bool = False,
     replay_encrypted_reasoning: bool = True, current_issuer_kind: Optional[str] = None,
-    current_issuer_model: Optional[str] = None, native_compaction_eligible: bool = False,
+    current_issuer_model: Optional[str] = None, native_compaction_eligible: bool = False, allow_audio: bool = False,
 ) -> list[dict[str, Any]]:
     """Convert internal chat-style messages to Responses input items.
 
@@ -736,7 +784,7 @@ def _chat_messages_to_responses_input(
         if role not in {"user", "assistant"}:
             continue
         content = msg.get("content", "")
-        content_parts = _chat_content_to_responses_parts(content, role=role)  # [] unless a list
+        content_parts = _chat_content_to_responses_parts(content, role=role, allow_audio=allow_audio)
         text_type = _text_type_for(role)
         content_text = (
             "".join(p["text"] for p in content_parts if p["type"] == text_type)
@@ -839,6 +887,7 @@ def _native_responses_replay_items(
             replay_encrypted_reasoning=bool(getattr(agent, "_codex_reasoning_replay_enabled", True)),
             current_issuer_kind=_classify_responses_issuer(base_url=getattr(agent, "base_url", None), **route),
             current_issuer_model=_wire_model_identity(effective_model),
+            allow_audio=supports_codex_audio(getattr(agent, "provider", None), getattr(agent, "base_url", None), effective_model),
             native_compaction_eligible=True,
         )
     except Exception:
@@ -885,6 +934,7 @@ class _PreflightCtx(NamedTuple):
     sanitize_harmony_tokens: bool
     drop_replay_item_ids: bool
     seen_ids: set
+    allow_audio: bool
 
 
 def _preflight_function_call(item: dict[str, Any], idx: int, ctx: _PreflightCtx) -> dict[str, Any]:
@@ -911,6 +961,8 @@ def _preflight_function_call_output(item: dict[str, Any], idx: int, ctx: _Prefli
             ptype = part.get("type") if isinstance(part, dict) else None
             if ptype == "input_text" and _nonempty_str(part.get("text")):
                 cleaned.append({"type": "input_text", "text": ctx.sanitize_text(part["text"])})
+            elif ptype == "input_audio":
+                raise ValueError("Codex Responses input_audio unsupported in tool outputs.")
             elif ptype == "input_image" and _nonempty_str(part.get("image_url")):
                 cleaned.append(_input_image_part(part, keep_empty_url=False))
         output_value: Any = cleaned or ""
@@ -991,6 +1043,8 @@ def _preflight_role_message(item: dict[str, Any], idx: int, ctx: _PreflightCtx) 
             validated.append({"type": text_type, "text": ctx.sanitize_text(text)})
         elif ptype in _IMAGE_PART_TYPES:
             validated.append(_input_image_part(part, role, keep_empty_url=True))
+        elif ptype == "input_audio":
+            validated.append(_input_audio_part(part, ctx.allow_audio and role == "user"))
         else:
             raise ValueError(
                 f"Codex Responses input[{idx}].content[{part_idx}] has unsupported type {part.get('type')!r}."
@@ -1005,12 +1059,12 @@ _PREFLIGHT_ITEM_HANDLERS: dict[str, Callable[..., Optional[dict[str, Any]]]] = {
 
 
 def _preflight_codex_input_items(
-    raw_items: Any, *, drop_replay_item_ids: bool = False, sanitize_harmony_tokens: bool = False,
+    raw_items: Any, *, drop_replay_item_ids: bool = False, sanitize_harmony_tokens: bool = False, allow_audio: bool = False,
 ) -> list[dict[str, Any]]:
     if not isinstance(raw_items, list):
         raise ValueError("Codex Responses input must be a list of input items.")
     sanitize_text = _neutralize_harmony_tokens if sanitize_harmony_tokens else (lambda text: text)
-    ctx = _PreflightCtx(sanitize_text, sanitize_harmony_tokens, drop_replay_item_ids, set())
+    ctx = _PreflightCtx(sanitize_text, sanitize_harmony_tokens, drop_replay_item_ids, set(), allow_audio)
     normalized: list[dict[str, Any]] = []
     for idx, item in enumerate(raw_items):
         if not isinstance(item, dict):
@@ -1142,7 +1196,7 @@ def extract_developer_prompt(items: Any) -> Optional[str]:
 
 def _preflight_codex_api_kwargs(
     api_kwargs: Any, *, allow_stream: bool = False, drop_replay_item_ids: bool = False,
-    sanitize_harmony_tokens: bool = False,
+    sanitize_harmony_tokens: bool = False, allow_audio: bool = False,
 ) -> dict[str, Any]:
     if not isinstance(api_kwargs, dict):
         raise ValueError("Codex Responses request must be a dict.")
@@ -1157,8 +1211,12 @@ def _preflight_codex_api_kwargs(
     model = api_kwargs.get("model")
     if not _nonblank(model):
         raise ValueError("Codex Responses request 'model' must be a non-empty string.")
+    # SDK extra_body wins over the top-level model, input and store fields.
+    extra_body = _optional_dict(api_kwargs, "extra_body")
+    allow_audio = allow_audio and {"model", "input", "store"}.isdisjoint(extra_body or {})
     input_items = _preflight_codex_input_items(
         raw_input, drop_replay_item_ids=drop_replay_item_ids, sanitize_harmony_tokens=sanitize_harmony_tokens,
+        allow_audio=allow_audio,
     )
     normalized: dict[str, Any] = {"model": model.strip()}
     raw_instructions = _str_or_empty(api_kwargs.get("instructions")).strip()
@@ -1189,7 +1247,6 @@ def _preflight_codex_api_kwargs(
         normalized["extra_headers"] = normalized_headers
     # extra_body is verbatim: xAI carries ``prompt_cache_key`` as a body-level
     # field, and the SDK serializes extra_body without per-field checks.
-    extra_body = _optional_dict(api_kwargs, "extra_body")
     if extra_body:
         normalized["extra_body"] = dict(extra_body)
     stream = api_kwargs.get("stream")

@@ -41,6 +41,8 @@ def _walk(value: Any, key: Any, *, hard: bool, number_key: Any = None) -> Any:
     # number_key: the key a number is checked under. Items of a list/tuple (nested lists too) inherit
     # the key the list sits under, so {"api_keys": [918273645546372819]} is masked; strings stay keyless.
     if isinstance(value, dict):
+        if "audio_url" in value and str(value.get("type")).strip().lower() == "input_audio":
+            return {"type": "text", "text": "[audio omitted]"}
         # Dictionary keys can themselves contain a credential (e.g. a token-indexed
         # tool argument). Keeping a raw key makes _settled fail even after every
         # value is masked, discarding otherwise safe siblings.

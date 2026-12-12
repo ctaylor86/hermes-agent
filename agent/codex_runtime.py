@@ -1323,6 +1323,7 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
         return bool(agent._interrupt_requested)
 
     def _open_codex_stream(next_api_kwargs: dict[str, Any]):
+        from agent.codex_responses_adapter import validate_stream_audio
         from hermes_cli.providers import is_actual_route
 
         if is_actual_route(
@@ -1333,6 +1334,7 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
                 "Actual requests require Chat Completions; refusing to call /responses."
             )
         stream_kwargs = _sanitize_consumer_codex_request(agent, next_api_kwargs)
+        validate_stream_audio(stream_kwargs, getattr(agent, "provider", None), getattr(active_client, "base_url", None))
         stream_kwargs["stream"] = True
         return active_client.responses.create(**bypass_sdk_request_transform(stream_kwargs))
 

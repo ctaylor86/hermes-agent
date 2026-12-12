@@ -124,7 +124,7 @@ class _AuxCallHooks:
     def pre(self) -> None:
         if not _has_hook(PRE_AUXILIARY_CALL):
             return
-        from agent.api_request_hooks import ApiRequestHooksMixin as _Sanitize
+        from agent.api_request_hooks import ApiRequestHooksMixin as _Sanitize, omit_hook_audio
 
         kwargs = self.kwargs
         messages = kwargs.get("messages")
@@ -136,8 +136,8 @@ class _AuxCallHooks:
         total_chars = sum(len(str(_field(m, "content") or "")) for m in messages)
         _fire(
             PRE_AUXILIARY_CALL, **self.base,
-            request_messages=list(messages),
-            system_prompt=_system_prompt(messages, kwargs),
+            request_messages=omit_hook_audio(messages),
+            system_prompt=omit_hook_audio(_system_prompt(messages, kwargs)),
             tool_count=len(kwargs.get("tools") or []),
             approx_input_tokens=total_chars // 4,
             request_char_count=total_chars,

@@ -504,14 +504,15 @@ def _apply_output_hooks(
         review_signals = build_review_signals(
             agent, memory_review_due=memory_review_due, skill_review_due=skill_review_due,
         ) if has_hook("post_llm_call") else None
+        from agent.api_request_hooks import omit_hook_audio
         _invoke_hook_safely(
             "post_llm_call", logger,
             session_id=agent.session_id,
             task_id=effective_task_id,
             turn_id=turn_id,
-            user_message=original_user_message,
+            user_message=omit_hook_audio(original_user_message),
             assistant_response=final_response,
-            conversation_history=list(messages),
+            conversation_history=omit_hook_audio(messages),
             model=agent.model,
             platform=platform,
             side_question_token=side_question_token,

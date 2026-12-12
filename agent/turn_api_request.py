@@ -78,8 +78,7 @@ def _fire_pre_api_request_hook(
                 request_messages = api_kwargs.get("input")
             if not isinstance(request_messages, list):
                 request_messages = api_messages
-            # Shallow copies: plugins may retain the lists; deepcopy is costly.
-            # ``request_messages``/``conversation_history`` are raw langfuse passthroughs.
+            from agent.api_request_hooks import omit_hook_audio
             # Anthropic (``system``) and Responses/Codex (``instructions``) move the system
             # prompt out of messages; pass it for observability.
             _invoke_hook(
@@ -88,8 +87,8 @@ def _fire_pre_api_request_hook(
                 turn_id=turn_id,
                 api_request_id=api_request_id,
                 session_id=agent.session_id or "",
-                user_message=original_user_message,
-                conversation_history=list(messages),
+                user_message=omit_hook_audio(original_user_message),
+                conversation_history=omit_hook_audio(messages),
                 platform=agent.platform or "",
                 model=agent.model,
                 provider=agent.provider,
@@ -97,15 +96,15 @@ def _fire_pre_api_request_hook(
                 api_mode=agent.api_mode,
                 api_call_count=api_call_count,
                 retry_count=retry_count,
-                request_messages=list(request_messages) if isinstance(request_messages, list) else [],
-                system_prompt=_system_prompt_for_hooks(api_kwargs, request_messages),
+                request_messages=omit_hook_audio(request_messages) if isinstance(request_messages, list) else [],
+                system_prompt=omit_hook_audio(_system_prompt_for_hooks(api_kwargs, request_messages)),
                 message_count=len(api_messages),
                 tool_count=len(agent.tools or []),
                 approx_input_tokens=approx_tokens,
                 request_char_count=total_chars,
                 max_tokens=agent.max_tokens,
                 started_at=api_start_time,
-                middleware_trace=list(_llm_middleware_trace),
+                middleware_trace=omit_hook_audio(_llm_middleware_trace),
                 request=agent._api_request_payload_for_hook(api_kwargs),
             )
     except Exception:

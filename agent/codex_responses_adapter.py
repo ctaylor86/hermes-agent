@@ -331,6 +331,50 @@ def supports_codex_audio(provider: Any, base_url: Any, model: Any) -> bool:
     return provider == "openai-codex" and model == "gpt-6.3-astra" and is_official_codex_base_url(str(base_url))
 
 
+_WAV_PREFIX = "data:audio/wav;base64,"
+_MAX_AUDIO_BASE64 = 20 * 1024 * 1024  # 15 MiB raw across the entire request
+
+
+def _check_audio_budget(items: list) -> None:
+    remaining = _MAX_AUDIO_BASE64
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        for part in _as_list(item.get("content")):
+            if not isinstance(part, dict) or _part_type(part) != "input_audio":
+                continue
+            url = part.get("audio_url")
+            if isinstance(url, str):
+                remaining -= max(0, len(url) - len(_WAV_PREFIX))
+            if remaining < 0:
+                raise ValueError("Codex Responses input_audio exceeds the 15 MiB request limit.")
+
+
+def _contains_audio(value: Any) -> bool:
+    if isinstance(value, dict):
+        return _part_type(value) == "input_audio" or any(_contains_audio(v) for v in value.values())
+    return isinstance(value, (list, tuple)) and any(_contains_audio(v) for v in value)
+
+
+def _audio_overrides_safe(extra_body: Optional[dict]) -> bool:
+    # The SDK merges explicit extra_body fields *after* transforming top-level input.
+    if not extra_body:
+        return True
+    if _contains_audio(extra_body.get("input")):
+        raise ValueError("Codex Responses input_audio unsupported in extra_body.input.")
+    return {"model", "input", "store"}.isdisjoint(extra_body)
+
+
+def validate_stream_audio(request: dict, provider: Any, base_url: Any) -> None:
+    """Relay can rewrite the request after preflight. Check it before the SDK bypass moves input."""
+    safe = _audio_overrides_safe(_optional_dict(request, "extra_body"))
+    items = request.get("input")
+    if _contains_audio(items):
+        allowed = safe and request.get("store") is False and supports_codex_audio(provider, base_url, request.get("model"))
+        if not allowed or _preflight_codex_input_items(items, allow_audio=True) != items:
+            raise ValueError("Codex Responses input_audio unsupported in the final request.")
+
+
 def _input_audio_part(part: dict, allowed: bool) -> dict:
     if not allowed:
         raise ValueError("Codex Responses input_audio unsupported for this route, model or role.")
@@ -340,15 +384,17 @@ def _input_audio_part(part: dict, allowed: bool) -> dict:
     import wave
 
     url = part.get("audio_url")
-    prefix = "data:audio/wav;base64,"
     # Bounded inline audio only. Never fetch a URL or open a path supplied in history.
-    if isinstance(url, str) and url.startswith(prefix) and len(url) <= len(prefix) + 20 * 1024 * 1024:
+    if isinstance(url, str) and url.startswith(_WAV_PREFIX) and len(url) <= len(_WAV_PREFIX) + _MAX_AUDIO_BASE64:
         try:
-            with wave.open(io.BytesIO(base64.b64decode(url[len(prefix):], validate=True))) as wav:
+            raw = base64.b64decode(url[len(_WAV_PREFIX):], validate=True)
+            source = io.BytesIO(raw)
+            with wave.open(source) as wav:
                 frames = wav.getnframes()
-                if (wav.getnchannels(), wav.getsampwidth(), wav.getframerate()) == (1, 2, 24000) and frames:
-                    if len(wav.readframes(frames)) == frames * 2:
-                        return {"type": "input_audio", "audio_url": url}
+                if (frames and (wav.getnchannels(), wav.getsampwidth(), wav.getframerate()) == (1, 2, 24000)
+                        and int.from_bytes(raw[4:8], "little") == len(raw) - 8
+                        and len(wav.readframes(frames)) == frames * 2 and source.tell() == len(raw)):
+                    return {"type": "input_audio", "audio_url": url}
         except (ValueError, EOFError, wave.Error, OSError, struct.error):
             pass
     raise ValueError("Expected an inline base64 WAV (24 kHz mono PCM16, at most 15 MiB).")
@@ -757,6 +803,8 @@ def _chat_messages_to_responses_input(
     Hermes' local history is never truncated by native compaction, so the full conversation is still on the
     wire.
     """
+    if allow_audio:
+        _check_audio_budget(messages)
     items: list[dict[str, Any]] = []
     # Parallel to ``items``: source chat message per item. Pruning reads a summary
     # carrier's provenance from the source; the converted item may be a lossy shape.
@@ -1063,6 +1111,8 @@ def _preflight_codex_input_items(
 ) -> list[dict[str, Any]]:
     if not isinstance(raw_items, list):
         raise ValueError("Codex Responses input must be a list of input items.")
+    if allow_audio:
+        _check_audio_budget(raw_items)
     sanitize_text = _neutralize_harmony_tokens if sanitize_harmony_tokens else (lambda text: text)
     ctx = _PreflightCtx(sanitize_text, sanitize_harmony_tokens, drop_replay_item_ids, set(), allow_audio)
     normalized: list[dict[str, Any]] = []
@@ -1211,9 +1261,8 @@ def _preflight_codex_api_kwargs(
     model = api_kwargs.get("model")
     if not _nonblank(model):
         raise ValueError("Codex Responses request 'model' must be a non-empty string.")
-    # SDK extra_body wins over the top-level model, input and store fields.
     extra_body = _optional_dict(api_kwargs, "extra_body")
-    allow_audio = allow_audio and {"model", "input", "store"}.isdisjoint(extra_body or {})
+    allow_audio = _audio_overrides_safe(extra_body) and allow_audio
     input_items = _preflight_codex_input_items(
         raw_input, drop_replay_item_ids=drop_replay_item_ids, sanitize_harmony_tokens=sanitize_harmony_tokens,
         allow_audio=allow_audio,

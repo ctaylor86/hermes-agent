@@ -12,7 +12,20 @@ from typing import Any, Dict, Optional
 
 from agent.usage_pricing import normalize_usage
 
-_SENSITIVE_HOOK_KEYS = {"api_key", "authorization", "proxy_authorization", "cookie", "set_cookie"}
+_SENSITIVE_HOOK_KEYS = {"api_key", "authorization", "proxy_authorization", "cookie", "set_cookie", "audio_url", "input_audio"}
+
+
+def omit_hook_audio(value: Any) -> Any:
+    """Keep uncapped history and wire copies useful without exporting recordings or their sidecars."""
+    if isinstance(value, dict):
+        if str(value.get("type")).strip().lower() == "input_audio":
+            return {"type": "text", "text": "[audio omitted]"}
+        return {key: omit_hook_audio(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [omit_hook_audio(item) for item in value]
+    if isinstance(value, str) and "data:audio/" in value:
+        return "[audio omitted]"  # a provider error can echo the data URI
+    return value
 
 
 def _model_dump(value: Any) -> Any:
@@ -73,6 +86,8 @@ class ApiRequestHooksMixin:
         if value is None or isinstance(value, (bool, int, float)):
             return value
         if isinstance(value, str):
+            if "data:audio/" in value:
+                return "[audio omitted]"
             if len(value) > max_string:
                 return value[:max_string] + f"...[truncated {len(value) - max_string} chars]"
             return value
@@ -192,7 +207,7 @@ class ApiRequestHooksMixin:
                 retry_count=retry_count,
                 max_retries=max_retries,
                 retryable=retryable,
-                reason=reason,
-                error={"type": error_type, "message": error_message},
+                reason=omit_hook_audio(reason),
+                error={"type": error_type, "message": omit_hook_audio(error_message)},
                 request=self._api_request_payload_for_hook(api_kwargs),
             )
